@@ -2,7 +2,7 @@ import { normalizeTopology } from '../policy/topology.js';
 import { digest, must, number } from '../policy/values.js';
 import { inspectPlan } from './plan.js';
 import { ledger } from './history.js';
-import { checkProjections } from './projection.js';
+import { checkProjections, checkTransitionProjections } from './projection.js';
 import { fetchPlan, workspace } from './store.js';
 
 function indexSnapshot(db, key) {
@@ -104,6 +104,12 @@ export function verifyHistory(db, maxEvents = 10000) {
         archived.add(event.plan);
         active = null;
         break;
+      case 'transition_proposed':
+      case 'transition_approved':
+      case 'handover_confirmed':
+      case 'address_assigned':
+        // 过渡聚合的逐事件与账簿行核对由 checkTransitionProjections 完成。
+        break;
       default:
         issues.push({ sequence: row.sequence, code: 'unknown_event' });
     }
@@ -121,5 +127,6 @@ export function verifyHistory(db, maxEvents = 10000) {
     issues.push({ sequence: tail, plan: name, code: 'unrecorded_plan' });
   }
   issues.push(...checkProjections(db, notes, workspaceState));
+  issues.push(...checkTransitionProjections(db, notes, workspaceState));
   return { passed: issues.length === 0, through: tail, planCount: proposed.size, current, issues };
 }

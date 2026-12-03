@@ -94,6 +94,30 @@ export function date(value) {
   return millis;
 }
 
+// 观察员的来源时间可能只给到分钟或秒。粗粒度时间展开为半开区间 [start, end)，
+// 边界是否落在区间内由归属层保守判定，绝不把粗时间戳当成精确瞬间。
+export function sourceTime(value) {
+  must(typeof value === 'string', 'invalid_time', '时间应为 UTC 字符串');
+  let match = /^(20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}):(\d{2})\.(\d{3})Z$/.exec(value);
+  if (match) {
+    const millis = date(value);
+    return { raw: value, precision: 'millis', start: millis, end: millis + 1 };
+  }
+  match = /^(20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}):(\d{2})Z$/.exec(value);
+  if (match) {
+    const canonical = `${match[1]}:${match[2]}.000Z`;
+    const start = date(canonical);
+    return { raw: value, precision: 'second', start, end: start + 1000 };
+  }
+  match = /^(20\d{2}-\d{2}-\d{2}T\d{2}:\d{2})Z$/.exec(value);
+  if (match) {
+    const canonical = `${match[1]}:00.000Z`;
+    const start = date(canonical);
+    return { raw: value, precision: 'minute', start, end: start + 60_000 };
+  }
+  throw new Problem('invalid_time', '时间应为 UTC：分钟精度 YYYY-MM-DDTHH:MMZ，或含秒/毫秒的完整时间');
+}
+
 export function ordered(values) {
   return [...values].sort((a, b) => a.id.localeCompare(b.id));
 }

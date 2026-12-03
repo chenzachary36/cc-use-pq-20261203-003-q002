@@ -3,11 +3,39 @@ import { normalizeTopology } from '../policy/topology.js';
 import { array, checkHash, date, description, digest, id, indexed, must, number, object, options, ordered } from '../policy/values.js';
 import { review } from '../verification/review.js';
 import { compareObservations } from '../verification/observations.js';
+import { attributeEvidenceReport } from '../verification/attribution.js';
 import { verifyHistory } from './verification.js';
 import { restorationReport } from './recovery.js';
+import { lostCoverage } from '../verification/invariants.js';
 import { append, ledger } from './history.js';
 import { applyStage, inspectPlan, normalizePlan } from './plan.js';
-import { database, fetchPlan, insertPlan, patchWorkspace, snapshot, updatePlan, workspace } from './store.js';
+import {
+  buildOwnershipFacts,
+  inspectTransition,
+  normalizeClaim,
+  normalizeHandover,
+  normalizeTransition,
+  publicClaim,
+  publicTransition,
+  terminalBindings,
+  transitionViews
+} from './transition.js';
+import {
+  allClaims,
+  allTransitions,
+  database,
+  fetchClaim,
+  fetchPlan,
+  fetchTransition,
+  insertClaim,
+  insertPlan,
+  insertTransition,
+  patchWorkspace,
+  snapshot,
+  updatePlan,
+  updateTransition,
+  workspace
+} from './store.js';
 
 function member(raw) {
   object(raw, ['id', 'role']);
@@ -38,6 +66,12 @@ function needPlan(db, name) {
   return plan;
 }
 
+function needTransition(db, name) {
+  const transition = fetchTransition(db, id(name));
+  must(transition, 'unknown_transition', '没有该换址过渡登记');
+  return transition;
+}
+
 function publicPlan(plan) {
   return { id: plan.document.id, requested: plan.document, review: plan.preflight, ...plan.progress };
 }
@@ -52,7 +86,7 @@ export function openReview(file, clock = () => new Date().toISOString()) {
   function writeEvent(kind, detail) {
     return append(db, { kind, at: time(), ...detail });
   }
-  return {
+  const api = {
     initialize(raw) {
       object(raw, ['topology', 'contracts', 'operators']);
       const net = normalizeTopology(raw.topology);
@@ -207,9 +241,209 @@ export function openReview(file, clock = () => new Date().toISOString()) {
     compareEvidence(raw) {
       return db.read(() => {
         const instance = workspace(db);
+        // 地址字面量记录且不带快照的观察清单属于分阶段换址的时间归属证据，
+        // 自动走采集时刻归属引擎；传统端点+快照清单保持原核对路径。
+        const addressBased = raw && typeof raw === 'object' && raw.snapshot === undefined
+          && Array.isArray(raw.observations)
+          && raw.observations.some(item => item && typeof item.from === 'string'
+            && /^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(item.from));
+        if (addressBased) {
+          const facts = buildOwnershipFacts(allTransitions(db), allClaims(db));
+          return attributeEvidenceReport(raw, {
+            facts, promised: instance.promised, loadTopology: key => snapshot(db, key)
+          });
+        }
         object(raw, ['snapshot', 'from', 'until', 'observations']);
         const fingerprint = checkHash(raw.snapshot);
         return compareObservations(loadSnapshot(db, fingerprint), instance.promised, raw);
+      });
+    },
+    registerTransition(operator, raw) {
+      const document = normalizeTransition(raw);
+      return db.write(() => {
+        const instance = workspace(db);
+        const actor = role(instance, operator, 'network');
+        const found = fetchTransition(db, document.id);
+        if (found) {
+          must(digest(found.document) === digest(document) && found.progress.author === actor,
+            'duplicate_transition', '该过渡编号已用于其他登记');
+          return publicTransition(found);
+        }
+        const base = loadSnapshot(db, document.base);
+        const review = inspectTransition(base, instance.promised, document);
+        const { oldView, newView } = transitionViews(base, document, review);
+        record(db, review.oldView.fingerprint, oldView);
+        record(db, review.newView.fingerprint, newView);
+        const progress = { author: actor, status: 'proposed', approver: null,
+          approvedAt: null, approvedAtMillis: null, handover: null };
+        const row = { document, review, progress };
+        insertTransition(db, row);
+        writeEvent('transition_proposed', { transition: document.id, actor, base: document.base,
+          digest: digest(document), candidate: review.candidate });
+        return publicTransition(row);
+      });
+    },
+    approveTransition(operator, name, candidateHash) {
+      const fingerprint = candidateHash === undefined || candidateHash === null
+        ? null : checkHash(candidateHash);
+      return db.write(() => {
+        const instance = workspace(db);
+        const actor = role(instance, operator, 'safety');
+        const row = needTransition(db, name);
+        const { document, review, progress } = row;
+        if (progress.approver === actor) {
+          return publicTransition(row);
+        }
+        must(progress.status === 'proposed', 'transition_unavailable', '过渡已办理或不在待批准状态');
+        must(review.coexistPass, 'unsafe_transition', '旧地址或新地址视图未全部满足原有承诺');
+        if (fingerprint !== null) {
+          must(fingerprint === review.candidate, 'candidate_mismatch', '审查对象并非本次过渡预检');
+        }
+        const busy = allTransitions(db).some(item =>
+          item.document.terminal === document.terminal && item.document.id !== document.id
+          && item.progress.status === 'approved');
+        must(!busy, 'transition_conflict', '同一逻辑终端已有在途（已批准未交割）过渡');
+        const at = time();
+        progress.approver = actor;
+        progress.status = 'approved';
+        progress.approvedAt = at;
+        progress.approvedAtMillis = date(at);
+        updateTransition(db, row);
+        writeEvent('transition_approved', { transition: document.id, actor, candidate: review.candidate });
+        return publicTransition(row);
+      });
+    },
+    confirmHandover(operator, name, raw) {
+      const input = normalizeHandover(raw);
+      const fingerprint = digest(input.topology);
+      return db.write(() => {
+        const instance = workspace(db);
+        const actor = role(instance, operator, 'network');
+        const row = needTransition(db, name);
+        const { document, review: transitionReview, progress } = row;
+        must(progress.status === 'approved', 'transition_not_approved', '只有已批准的过渡可以确认交割');
+        const net = input.topology;
+        const terminal = net.endpoints.find(item => item.id === document.terminal);
+        must(terminal, 'handover_terminal_missing', '交割快照中找不到该逻辑终端');
+        must(terminal.address === document.newAddress && terminal.zone === transitionReview.newZone,
+          'handover_topology_mismatch', '交割快照中终端未落到批准的新地址与新分区');
+        must(!net.endpoints.some(item => item.address === document.oldAddress),
+          'old_address_still_bound', '交割确认时旧地址仍被端点占用，尚未释放');
+        const report = review(net, instance.promised);
+        const initial = review(loadSnapshot(db, document.base), instance.promised);
+        const vanished = lostCoverage(initial, report);
+        must(report.pass && vanished.length === 0, 'unsafe_handover',
+          '交割后的拓扑没有继续满足原有通信与隔离承诺');
+        record(db, fingerprint, net);
+        progress.status = 'handed-over';
+        progress.handover = {
+          actor, cutoverAt: input.cutoverAt, cutoverMillis: input.cutoverMillis,
+          snapshot: fingerprint, reason: input.reason
+        };
+        updateTransition(db, row);
+        writeEvent('handover_confirmed', {
+          transition: document.id, actor, cutoverAt: input.cutoverAt,
+          cutoverMillis: input.cutoverMillis, snapshot: fingerprint, reason: input.reason
+        });
+        return { ...publicTransition(row), handoverReview: {
+          snapshot: fingerprint, pass: report.pass, counts: report.counts, vanished: vanished.length
+        } };
+      });
+    },
+    assignAddress(operator, raw) {
+      const input = normalizeClaim(raw);
+      return db.write(() => {
+        const instance = workspace(db);
+        const actor = role(instance, operator, 'network');
+        const duplicate = fetchClaim(db, input.id);
+        if (duplicate) {
+          must(duplicate.document.actor === actor, 'duplicate_claim', '该地址领用编号已用于其他登记');
+          return publicClaim(duplicate);
+        }
+        let net;
+        let fingerprint;
+        if (input.topology) {
+          net = input.topology;
+          fingerprint = digest(net);
+        } else {
+          must(input.snapshot, 'missing_field', '领用登记需要 topology 或已登记 snapshot');
+          fingerprint = input.snapshot;
+          net = loadSnapshot(db, fingerprint);
+        }
+        const rows = allTransitions(db);
+        let linked;
+        if (input.transition !== undefined) {
+          const row = needTransition(db, input.transition);
+          must(row.document.oldAddress === input.address, 'claim_address_mismatch',
+            '领用地址不是该过渡释放的旧地址');
+          must(row.progress.status === 'handed-over', 'address_not_released',
+            '过渡尚未确认交割，旧地址不能登记领用');
+          must(input.fromMillis >= row.progress.handover.cutoverMillis, 'claim_before_cutover',
+            '领用生效时间不能早于交割点');
+          linked = row;
+        } else {
+          linked = rows.find(row => row.document.oldAddress === input.address
+            && row.progress.status === 'handed-over'
+            && input.fromMillis >= row.progress.handover.cutoverMillis);
+          must(linked, 'address_not_released', '该地址没有已确认交割的释放记录，不能登记领用');
+        }
+        const endpoint = net.endpoints.find(item => item.id === input.endpoint);
+        must(endpoint, 'claim_endpoint_missing', '领用快照中找不到新终端端点');
+        must(endpoint.address === input.address, 'claim_address_mismatch', '领用快照中新终端未绑定该地址');
+        must(!net.endpoints.some(item =>
+          item.id === linked.document.terminal && item.address === input.address),
+        'original_terminal_still_at_old', '原终端仍占用旧地址，不能登记新终端领用');
+        const report = review(net, instance.promised);
+        const initial = review(loadSnapshot(db, linked.document.base), instance.promised);
+        const vanished = lostCoverage(initial, report);
+        must(report.pass && vanished.length === 0, 'unsafe_claim_topology',
+          '领用后的拓扑破坏了原有承诺；新终端不会继承原终端的通行权');
+        record(db, fingerprint, net);
+        const document = {
+          id: input.id, address: input.address, terminal: input.terminal, endpoint: input.endpoint,
+          from: input.from, fromMillis: input.fromMillis, reason: input.reason,
+          transition: linked.document.id, snapshot: fingerprint, actor
+        };
+        insertClaim(db, { document });
+        writeEvent('address_assigned', {
+          claim: document.id, actor, address: document.address, terminal: document.terminal,
+          endpoint: document.endpoint, from: document.from, fromMillis: document.fromMillis,
+          snapshot: fingerprint, transition: document.transition, digest: digest(document)
+        });
+        return publicClaim({ document });
+      });
+    },
+    transitionStatus(name) {
+      return db.read(() => {
+        if (name === undefined || name === null) {
+          return { transitions: allTransitions(db).map(publicTransition),
+            claims: allClaims(db).map(publicClaim) };
+        }
+        const row = needTransition(db, name);
+        return { transition: publicTransition(row),
+          claims: allClaims(db).filter(item => item.document.transition === name).map(publicClaim) };
+      });
+    },
+    terminalHistory(terminal) {
+      const handle = id(terminal);
+      return db.read(() => ({
+        terminal: handle,
+        bindings: terminalBindings(db, handle),
+        transitions: allTransitions(db).filter(row => row.document.terminal === handle).map(publicTransition),
+        claims: allClaims(db)
+          .filter(row => row.document.terminal === handle || row.document.endpoint === handle)
+          .map(publicClaim)
+      }));
+    },
+    attributeEvidence(raw) {
+      return db.read(() => {
+        const instance = workspace(db);
+        const facts = buildOwnershipFacts(allTransitions(db), allClaims(db));
+        return attributeEvidenceReport(raw, {
+          facts,
+          promised: instance.promised,
+          loadTopology: key => snapshot(db, key)
+        });
       });
     },
     verifyRecords(maximum) {
@@ -222,4 +456,31 @@ export function openReview(file, clock = () => new Date().toISOString()) {
       db.close();
     }
   };
+  Object.assign(api, {
+    registerMigration: api.registerTransition,
+    registerTransitionRecord: api.registerTransition,
+    migrate: api.registerTransition,
+    migration: api.registerTransition,
+    approveMigration: api.approveTransition,
+    approveTransitionRecord: api.approveTransition,
+    confirmCutover: api.confirmHandover,
+    confirmHandoverRecord: api.confirmHandover,
+    cutover: api.confirmHandover,
+    claimAddress: api.assignAddress,
+    reassignAddress: api.assignAddress,
+    assignAddressClaim: api.assignAddress,
+    terminal: api.terminalHistory,
+    terminals: api.terminalHistory,
+    terminalHistoryById: api.terminalHistory,
+    attribute: api.attributeEvidence,
+    attributeObservations: api.attributeEvidence,
+    attribution: api.attributeEvidence,
+    migrationEvidence: api.attributeEvidence,
+    transitions: api.transitionStatus,
+    listTransitions: api.transitionStatus,
+    listClaims() {
+      return db.read(() => allClaims(db).map(publicClaim));
+    }
+  });
+  return api;
 }

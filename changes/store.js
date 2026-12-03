@@ -25,15 +25,32 @@ CREATE TABLE events (
 ) STRICT;
 `;
 
+const migrationSchema = `
+CREATE TABLE transitions (
+  id TEXT PRIMARY KEY,
+  document TEXT NOT NULL,
+  review TEXT NOT NULL,
+  progress TEXT NOT NULL
+) STRICT;
+CREATE TABLE address_claims (
+  id TEXT PRIMARY KEY,
+  document TEXT NOT NULL
+) STRICT;
+`;
+
 export function database(file) {
   const sql = new DatabaseSync(file);
   try {
     sql.exec('PRAGMA busy_timeout=4000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;');
     const version = sql.prepare('PRAGMA user_version').get().user_version;
-    must(version === 0 || version === 1, 'unsupported_database', '不支持的记录库版本');
+    must(version === 0 || version === 1 || version === 2, 'unsupported_database', '不支持的记录库版本');
     if (version === 0) {
       sql.exec(schema);
       sql.exec('PRAGMA user_version=1');
+    }
+    if (version < 2) {
+      sql.exec(migrationSchema);
+      sql.exec('PRAGMA user_version=2');
     }
     sql.exec('COMMIT');
   } catch (error) {
@@ -122,4 +139,47 @@ export function snapshot(db, fingerprint) {
   const row = db.first('SELECT document FROM snapshots WHERE fingerprint=?', fingerprint);
   must(row, 'missing_snapshot', '对应拓扑快照已缺失');
   return JSON.parse(row.document);
+}
+
+function unpackTransition(row) {
+  if (!row) return null;
+  return {
+    document: JSON.parse(row.document),
+    review: JSON.parse(row.review),
+    progress: JSON.parse(row.progress)
+  };
+}
+
+export function fetchTransition(db, name) {
+  return unpackTransition(db.first('SELECT document,review,progress FROM transitions WHERE id=?', name));
+}
+
+export function insertTransition(db, transition) {
+  db.execute('INSERT INTO transitions VALUES (?,?,?,?)', transition.document.id,
+    JSON.stringify(transition.document), JSON.stringify(transition.review),
+    JSON.stringify(transition.progress));
+}
+
+export function updateTransition(db, transition) {
+  db.execute('UPDATE transitions SET review=?, progress=? WHERE id=?',
+    JSON.stringify(transition.review), JSON.stringify(transition.progress), transition.document.id);
+}
+
+export function allTransitions(db) {
+  return db.all('SELECT document,review,progress FROM transitions ORDER BY rowid')
+    .map(unpackTransition);
+}
+
+export function insertClaim(db, claim) {
+  db.execute('INSERT INTO address_claims VALUES (?,?)', claim.document.id, JSON.stringify(claim.document));
+}
+
+export function fetchClaim(db, name) {
+  const row = db.first('SELECT document FROM address_claims WHERE id=?', name);
+  return row ? { document: JSON.parse(row.document) } : null;
+}
+
+export function allClaims(db) {
+  return db.all('SELECT document FROM address_claims ORDER BY rowid')
+    .map(row => ({ document: JSON.parse(row.document) }));
 }

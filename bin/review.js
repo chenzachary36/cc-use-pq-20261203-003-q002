@@ -20,6 +20,23 @@ const help = {
     'status 记录库 [方案编号]',
     'inspect 记录库 [快照指纹]',
     'evidence 记录库 观察清单',
+    'transition 记录库 网管 过渡登记文件',
+    'register-transition 记录库 网管 过渡登记文件',
+    'migrate 记录库 网管 过渡登记文件',
+    'migration 记录库 网管 过渡登记文件',
+    'approve-transition 记录库 安全审核员 过渡编号 [审查指纹]',
+    'approve-migration 记录库 安全审核员 过渡编号 [审查指纹]',
+    'handover 记录库 网管 过渡编号 交割文件',
+    'confirm-handover 记录库 网管 过渡编号 交割文件',
+    'confirm-cutover 记录库 网管 过渡编号 交割文件',
+    'assign-address 记录库 网管 旧地址领用文件',
+    'claim-address 记录库 网管 旧地址领用文件',
+    'reassign-address 记录库 网管 旧地址领用文件',
+    'transitions 记录库 [过渡编号]',
+    'terminal 记录库 逻辑终端编号',
+    'terminal-history 记录库 逻辑终端编号',
+    'attribute 记录库 归属观察清单',
+    'attribution 记录库 归属观察清单',
     'verify 记录库',
     'history 记录库 [起始位置] [页大小] [外部锚点]'
   ]
@@ -73,6 +90,37 @@ async function handle(api, action, args) {
     case 'evidence':
       arity(args, 1);
       return api.compareEvidence(await input(one));
+    case 'transition':
+    case 'register-transition':
+    case 'migrate':
+    case 'migration':
+      arity(args, 2);
+      return api.registerTransition(one, await input(two));
+    case 'approve-transition':
+    case 'approve-migration':
+      arity(args, 2, 3);
+      return api.approveTransition(one, two, three);
+    case 'handover':
+    case 'confirm-handover':
+    case 'confirm-cutover':
+      arity(args, 3);
+      return api.confirmHandover(one, two, await input(three));
+    case 'assign-address':
+    case 'claim-address':
+    case 'reassign-address':
+      arity(args, 2);
+      return api.assignAddress(one, await input(two));
+    case 'transitions':
+      arity(args, 0, 1);
+      return api.transitionStatus(one);
+    case 'terminal':
+    case 'terminal-history':
+      arity(args, 1);
+      return api.terminalHistory(one);
+    case 'attribute':
+    case 'attribution':
+      arity(args, 1);
+      return api.attributeEvidence(await input(one));
     case 'verify':
       arity(args, 0);
       return api.verifyRecords();
